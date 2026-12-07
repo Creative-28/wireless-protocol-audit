@@ -1,0 +1,49 @@
+{
+  "modules": {
+    "protocol_audit.cases": [
+      {
+        "file": "protocol_audit/cases/seed.py",
+        "summary": "Early example used to create the first verified experience.",
+        "functions": [
+          {
+            "name": "lease_timers",
+            "start_line": 3,
+            "end_line": 5,
+            "summary": "Return T1, T2 and lease duration in seconds.",
+            "calls": []
+          },
+          {
+            "name": "lease_label",
+            "start_line": 8,
+            "end_line": 10,
+            "summary": "Describe the unit presented in the teaching demo.",
+            "calls": []
+          },
+          {
+            "name": "describe_lease",
+            "start_line": 13,
+            "end_line": 15,
+            "summary": "Format the teaching schedule for display.",
+            "calls": [
+              "lease_label",
+              "lease_timers"
+            ]
+          }
+        ]
+      },
+      {
+        "file": "protocol_audit/cases/normal.py",
+        "summary": "Independent control fixture with valid, non-default timer values.",
+        "functions": [
+          {
+            "name": "lease_timers",
+            "start_line": 3,
+            "end_line": 5,
+            "summary": "Return T1, T2 and lease duration in seconds.",
+            "calls": []
+          }
+        ]
+      }
+    ]
+  }
+}

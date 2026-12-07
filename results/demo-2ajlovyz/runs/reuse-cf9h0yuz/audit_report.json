@@ -1,0 +1,23 @@
+{
+  "case_id": "c2c0dab21733f82302cca18eb5bbcebc050b9d5c6b4ef9cee06d679b50364b0b",
+  "protocol": "DHCPv4",
+  "rule_id": "rfc2131-4.4.5-timer-order",
+  "problem_type": "lease_timer_order",
+  "section": "RFC 2131 §4.4.5",
+  "requirement": "T1 < T2 < lease duration",
+  "rfc_url": "https://www.rfc-editor.org/rfc/rfc2131.html#section-4.4.5",
+  "location": {
+    "file": "protocol_audit/cases/reuse.py",
+    "function": "lease_timers",
+    "line": 5
+  },
+  "observed": {
+    "t1": 105,
+    "t2": 96,
+    "duration": 120
+  },
+  "status": "deviation",
+  "reason": "Observed T1=105, T2=96, lease duration=120. The required order is violated.",
+  "sample": "reuse",
+  "source_sha256": "2fbc3e342b2b28e21025db8cff78e191551bb2f12272765e5e142e123580879c"
+}

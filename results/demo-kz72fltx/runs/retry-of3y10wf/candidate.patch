@@ -1,0 +1,8 @@
+--- a/protocol_audit/cases/retry.py
++++ b/protocol_audit/cases/retry.py
+@@ -2,4 +2,4 @@
+ 
+ def lease_timers() -> tuple[int, int, int]:
+     """Return T1, T2 and lease duration in seconds."""
+-    return (20, 12, 100)
++    return (50, 87, 100)

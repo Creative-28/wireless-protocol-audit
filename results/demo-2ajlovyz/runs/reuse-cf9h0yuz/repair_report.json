@@ -1,0 +1,127 @@
+{
+  "case_id": "c2c0dab21733f82302cca18eb5bbcebc050b9d5c6b4ef9cee06d679b50364b0b",
+  "rule_id": "rfc2131-4.4.5-timer-order",
+  "sample": "reuse",
+  "status": "verified",
+  "attempts": [
+    {
+      "strategy": "keep-existing-t2",
+      "experience_id": "7cc5042acf947127ae44ebfa59aac406fa606624e52d17e510374121cef09cb8",
+      "candidate": {
+        "t1": 60,
+        "t2": 96,
+        "duration": 120
+      },
+      "checks": [
+        {
+          "check": "source_outside_timer_tuple_preserved",
+          "passed": true
+        },
+        {
+          "check": "lease_duration_preserved",
+          "passed": true
+        },
+        {
+          "check": "rfc_timer_order",
+          "passed": true
+        },
+        {
+          "check": "lease_phase_boundaries",
+          "passed": true,
+          "observations": [
+            {
+              "elapsed": 0,
+              "expected": "BOUND",
+              "observed": "BOUND"
+            },
+            {
+              "elapsed": 59,
+              "expected": "BOUND",
+              "observed": "BOUND"
+            },
+            {
+              "elapsed": 60,
+              "expected": "RENEWING",
+              "observed": "RENEWING"
+            },
+            {
+              "elapsed": 95,
+              "expected": "RENEWING",
+              "observed": "RENEWING"
+            },
+            {
+              "elapsed": 96,
+              "expected": "REBINDING",
+              "observed": "REBINDING"
+            },
+            {
+              "elapsed": 119,
+              "expected": "REBINDING",
+              "observed": "REBINDING"
+            },
+            {
+              "elapsed": 120,
+              "expected": "EXPIRED",
+              "observed": "EXPIRED"
+            }
+          ]
+        },
+        {
+          "check": "known_good_control",
+          "passed": true,
+          "observations": [
+            {
+              "elapsed": 0,
+              "expected": "BOUND",
+              "observed": "BOUND"
+            },
+            {
+              "elapsed": 44,
+              "expected": "BOUND",
+              "observed": "BOUND"
+            },
+            {
+              "elapsed": 45,
+              "expected": "RENEWING",
+              "observed": "RENEWING"
+            },
+            {
+              "elapsed": 69,
+              "expected": "RENEWING",
+              "observed": "RENEWING"
+            },
+            {
+              "elapsed": 70,
+              "expected": "REBINDING",
+              "observed": "REBINDING"
+            },
+            {
+              "elapsed": 79,
+              "expected": "REBINDING",
+              "observed": "REBINDING"
+            },
+            {
+              "elapsed": 80,
+              "expected": "EXPIRED",
+              "observed": "EXPIRED"
+            }
+          ]
+        }
+      ],
+      "passed": true
+    }
+  ],
+  "matching_experiences": [
+    {
+      "case_id": "7cc5042acf947127ae44ebfa59aac406fa606624e52d17e510374121cef09cb8",
+      "sample": "seed",
+      "rule_id": "rfc2131-4.4.5-timer-order",
+      "strategy": "keep-existing-t2",
+      "saved_at": "2026-12-05 14:29:13",
+      "prior_uses": 0,
+      "successful_uses": 0,
+      "score": 0.5
+    }
+  ],
+  "patch": "--- a/protocol_audit/cases/reuse.py\n+++ b/protocol_audit/cases/reuse.py\n@@ -2,4 +2,4 @@\n \n def lease_timers() -> tuple[int, int, int]:\n     \"\"\"Return T1, T2 and lease duration in seconds.\"\"\"\n-    return (105, 96, 120)\n+    return (60, 96, 120)\n"
+}

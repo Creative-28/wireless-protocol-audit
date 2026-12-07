@@ -1,0 +1,23 @@
+{
+  "case_id": "c949a831122f639282c74038893730baf18494f0002fdb6687d221314899c1c7",
+  "protocol": "DHCPv4",
+  "rule_id": "rfc2131-4.4.5-timer-order",
+  "problem_type": "lease_timer_order",
+  "section": "RFC 2131 §4.4.5",
+  "requirement": "T1 < T2 < lease duration",
+  "rfc_url": "https://www.rfc-editor.org/rfc/rfc2131.html#section-4.4.5",
+  "location": {
+    "file": "cases/normal.py",
+    "function": "lease_timers",
+    "line": 5
+  },
+  "observed": {
+    "t1": 45,
+    "t2": 70,
+    "duration": 80
+  },
+  "status": "conforming",
+  "reason": "Observed T1=45, T2=70, lease duration=80. The timer order conforms.",
+  "sample": "normal",
+  "source_sha256": "d8abc2a2f26d4b7472a8f7b32856d2175f093c0c3f09a58825c9e04bd351e43f"
+}

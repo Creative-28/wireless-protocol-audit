@@ -1,0 +1,41 @@
+{
+  "check": "lease_phase_boundaries",
+  "passed": true,
+  "observations": [
+    {
+      "elapsed": 0,
+      "expected": "BOUND",
+      "observed": "BOUND"
+    },
+    {
+      "elapsed": 44,
+      "expected": "BOUND",
+      "observed": "BOUND"
+    },
+    {
+      "elapsed": 45,
+      "expected": "RENEWING",
+      "observed": "RENEWING"
+    },
+    {
+      "elapsed": 69,
+      "expected": "RENEWING",
+      "observed": "RENEWING"
+    },
+    {
+      "elapsed": 70,
+      "expected": "REBINDING",
+      "observed": "REBINDING"
+    },
+    {
+      "elapsed": 79,
+      "expected": "REBINDING",
+      "observed": "REBINDING"
+    },
+    {
+      "elapsed": 80,
+      "expected": "EXPIRED",
+      "observed": "EXPIRED"
+    }
+  ]
+}

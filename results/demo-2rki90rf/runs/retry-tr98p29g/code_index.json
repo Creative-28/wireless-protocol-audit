@@ -1,0 +1,32 @@
+{
+  "modules": {
+    "protocol_audit.cases": [
+      {
+        "file": "protocol_audit/cases/retry.py",
+        "summary": "Example in which preserving the old T2 is insufficient.",
+        "functions": [
+          {
+            "name": "lease_timers",
+            "start_line": 3,
+            "end_line": 5,
+            "summary": "Return T1, T2 and lease duration in seconds.",
+            "calls": []
+          }
+        ]
+      },
+      {
+        "file": "protocol_audit/cases/normal.py",
+        "summary": "Independent control fixture with valid, non-default timer values.",
+        "functions": [
+          {
+            "name": "lease_timers",
+            "start_line": 3,
+            "end_line": 5,
+            "summary": "Return T1, T2 and lease duration in seconds.",
+            "calls": []
+          }
+        ]
+      }
+    ]
+  }
+}
