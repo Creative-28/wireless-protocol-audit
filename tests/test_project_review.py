@@ -1,0 +1,128 @@
+"""Regression tests for submitted source, RFC evidence, and project archival."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from protocol_audit.experience_agent import ExperienceAgent
+from protocol_audit.model_agents import ModelAgents
+from protocol_audit.model_client import ModelClient
+from protocol_audit.project_verification import verify_review
+from protocol_audit.review import review_submission, revise_review
+from protocol_audit.submission import read_section
+
+RULE = "The limit must be positive."
+RFC = (
+    "Request for Comments: 99999\n\n  3.2 Limits .... 5\n"
+    f"3.2 Limits\n\n   {RULE}\n\n3.3 Next section\n   Other text.\n"
+)
+SOURCE = "int limit(void) {\n    return 0;\n}\n"
+
+
+class ProjectReviewTests(unittest.TestCase):
+    def test_submitted_source_candidate_and_verified_experience(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "limits.c"
+            rfc = root / "rfc99999.txt"
+            source.write_text(SOURCE, encoding="utf-8")
+            rfc.write_text(RFC, encoding="utf-8")
+            section = read_section(rfc, "3.2")
+            self.assertIn(RULE, section.text)
+            self.assertNotIn("Other text", section.text)
+
+            client = ModelClient("https://example.test/v1", "integration-test")
+            review_contexts = []
+
+            def respond(request):
+                payload = json.loads(request.data)
+                tool = payload["tool_choice"]["function"]["name"]
+                context = json.loads(payload["messages"][-1]["content"])
+                review_contexts.append((tool, context))
+                replies = {
+                    "select_review_window": {"id": "w1", "reason": "selected limits function"},
+                    "assess_source": {
+                        "status": "potential_deviation", "problem_type": "field_handling",
+                        "reason": "the function returns zero", "rfc_quote": RULE,
+                        "first_line": "2", "last_line": "2",
+                    },
+                    "propose_correction": {
+                        "decision": "candidate", "replacement": "    return 1;",
+                        "reason": "satisfy the positive limit", "experience_id": "",
+                    },
+                    "draft_experience_note": {"lesson": "verify the existing limit test"},
+                }
+                return {"choices": [{"message": {"tool_calls": [{
+                    "type": "function", "function": {"name": tool, "arguments": json.dumps(replies[tool])},
+                }]}}]}
+
+            workspace = root / "results"
+            with patch.object(ModelClient, "send", side_effect=respond):
+                result = review_submission(workspace, source, rfc, "3.2", "TestProtocol", ModelAgents(client))
+            path = Path(result["path"])
+            self.assertEqual(result["repair_status"], "pending_verification")
+            self.assertEqual(source.read_text(encoding="utf-8"), SOURCE)
+            self.assertFalse((workspace / "experience.sqlite3").exists())
+            self.assertEqual(len(review_contexts), 4)
+            self.assertIn(RULE, review_contexts[1][1]["rfc"]["text"])
+
+            candidate = path / "candidate" / source.name
+            self.assertEqual(candidate.read_text(encoding="utf-8"), SOURCE.replace("return 0", "return 1"))
+            self.assertIn("+    return 1;", (path / "candidate.patch").read_text(encoding="utf-8"))
+            before = root / "before.xml"
+            after = root / "after.xml"
+            before.write_text(
+                '<testsuite><testcase classname="Limits" name="positive"><failure/></testcase>'
+                '<testcase classname="Limits" name="control"/></testsuite>', encoding="utf-8",
+            )
+            after.write_text(
+                '<testsuite><testcase classname="Limits" name="positive"/></testsuite>', encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                verify_review(workspace, path, source, before, after, "Limits::positive")
+
+            failed = verify_review(workspace, path, candidate, before, after, "Limits::positive")
+            self.assertEqual(failed["status"], "verification_failed")
+            self.assertFalse(failed["archived"])
+
+            with patch.object(ModelClient, "send", side_effect=respond):
+                repeated = revise_review(workspace, path, ModelAgents(client))
+            self.assertEqual(repeated["repair_status"], "needs_review")
+            self.assertEqual(review_contexts[-1][1]["previous_attempt"]["failed_checks"][0]["check"],
+                             "baseline_controls_preserved")
+
+            after.write_text(
+                '<testsuite><testcase classname="Limits" name="positive"/>'
+                '<testcase classname="Limits" name="control"/></testsuite>', encoding="utf-8",
+            )
+            verified = verify_review(workspace, path, candidate, before, after, "Limits::positive")
+            self.assertEqual(verified["status"], "verified")
+            self.assertTrue(verified["archived"])
+            self.assertFalse(verify_review(workspace, path, candidate, before, after, "Limits::positive")["archived"])
+            self.assertEqual(ExperienceAgent(workspace / "experience.sqlite3", read_only=True).count(), 1)
+
+            # A different submitted revision can now retrieve the verified summary.
+            source.write_text("/* updated implementation */\n" + SOURCE, encoding="utf-8")
+            def next_response(request):
+                result = respond(request)
+                function = result["choices"][0]["message"]["tool_calls"][0]["function"]
+                if function["name"] == "assess_source":
+                    evidence = json.loads(function["arguments"])
+                    evidence.update({"first_line": "3", "last_line": "3"})
+                    function["arguments"] = json.dumps(evidence)
+                return result
+
+            with patch.object(ModelClient, "send", side_effect=next_response):
+                review_submission(workspace, source, rfc, "3.2", "TestProtocol", ModelAgents(client))
+            repair_inputs = [context for tool, context in review_contexts if tool == "propose_correction"]
+            self.assertEqual(len(repair_inputs[-1]["shortlist"]), 1)
+            self.assertIn("lesson", repair_inputs[-1]["shortlist"][0])
+
+    def test_unknown_section_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "rfc99999.txt"
+            path.write_text(RFC, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not found"):
+                read_section(path, "3.9")

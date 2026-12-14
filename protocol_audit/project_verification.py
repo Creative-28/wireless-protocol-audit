@@ -2,84 +2,237 @@
 
 import hashlib
 import json
+from collections import Counter
 from pathlib import Path
 from xml.etree import ElementTree
 
+from .detection_agent import citation_matches
 from .experience_agent import ExperienceScope
 from .pipeline import make_experience_agent, write_report
-from .submission import resolve_review
+from .submission import RfcSection, fingerprint, indexed_source, resolve_review
 
 
-def junit_results(path: Path) -> tuple[dict[str, str], str]:
+def _tag(node: ElementTree.Element) -> str:
+    return node.tag.rsplit("}", 1)[-1]
+
+
+def _case_result(node: ElementTree.Element) -> tuple[str, str]:
+    # 一些测试框架把跳过、禁用或失败状态写在属性中，不能一律当作通过。
+    markers = {_tag(child): child for child in node}
+    flags = {node.get(key, "").strip().lower() for key in ("status", "result")}
+    if node.get("disabled", "").lower() in ("true", "1"):
+        flags.add("disabled")
+    for status, aliases in (
+        ("error", {"error", "errored"}),
+        ("failure", {"failure", "failed", "fail"}),
+        ("skipped", {"skipped", "skip", "notrun", "disabled", "suppressed", "ignored"}),
+    ):
+        if status in markers or flags & aliases:
+            detail = markers.get(status, node)
+            message = detail.get("message") or detail.text or detail.get("type") or ""
+            return status, " ".join(message[:1000].split())[:240]
+    if flags - {"", "run", "completed", "passed", "pass", "success", "successful"}:
+        raise ValueError(f"Unknown JUnit status for {node.get('name')}.")
+    return "passed", ""
+
+
+def junit_results(path: Path, *, messages: dict[str, str] | None = None) -> tuple[dict[str, str], str]:
     data = path.read_bytes()
     root = ElementTree.fromstring(data)
+    if _tag(root) not in ("testsuite", "testsuites"):
+        raise ValueError(f"Expected a JUnit test suite in {path.name}.")
     results = {}
-    for node in root.iter():
-        if node.tag.rsplit("}", 1)[-1] != "testcase":
-            continue
-        name = node.get("name")
-        group = node.get("classname")
-        if not name:
-            raise ValueError(f"A JUnit test case in {path.name} has no name.")
-        test_id = f"{group}::{name}" if group else name
-        if test_id in results:
-            raise ValueError(f"Duplicate JUnit test ID in {path.name}: {test_id}")
-        statuses = {child.tag.rsplit("}", 1)[-1] for child in node}
-        results[test_id] = next((status for status in ("error", "failure", "skipped") if status in statuses), "passed")
+
+    def read_suite(suite: ElementTree.Element) -> Counter:
+        counts = Counter()
+        for node in suite:
+            tag = _tag(node)
+            if tag in ("testsuite", "testsuites"):
+                counts.update(read_suite(node))
+            elif tag in ("failure", "error"):
+                raise ValueError(f"Suite-level {tag} in {path.name}.")
+            elif tag == "testcase":
+                name = (node.get("name") or "").strip()
+                group = (node.get("classname") or "").strip()
+                if not name:
+                    raise ValueError(f"A JUnit test case in {path.name} has no name.")
+                test_id = f"{group}::{name}" if group else name
+                if test_id in results:
+                    raise ValueError(f"Duplicate JUnit test ID in {path.name}: {test_id}")
+                status, message = _case_result(node)
+                results[test_id] = status
+                counts[status] += 1
+                if messages is not None and status in ("failure", "error"):
+                    messages[test_id] = message
+        # 汇总数字与用例明细冲突时，拒绝把不完整的报告作为通过证据。
+        states = {suite.get(key, "").strip().lower() for key in ("status", "result")}
+        if states & {"error", "errored", "aborted", "cancelled", "canceled", "interrupted"}:
+            raise ValueError(f"Suite execution did not complete successfully in {path.name}.")
+        if states & {"fail", "failed", "failure"} and not (counts["failure"] or counts["error"]):
+            raise ValueError(f"Suite failure without matching JUnit test details in {path.name}.")
+        for key, count in (("tests", counts.total()), ("failures", counts["failure"]), ("errors", counts["error"])):
+            if key in suite.attrib and int(suite.attrib[key]) != count:
+                raise ValueError(f"Inconsistent JUnit {key} count in {path.name}.")
+        # 部分框架分开统计禁用与跳过的用例，二者在此均不作为通过项。
+        for key in ("skipped", "disabled"):
+            if key in suite.attrib and not 0 <= int(suite.attrib[key]) <= counts["skipped"]:
+                raise ValueError(f"Inconsistent JUnit {key} count in {path.name}.")
+        return counts
+
+    read_suite(root)
     if not results:
         raise ValueError(f"No test cases were found in {path.name}.")
     return results, hashlib.sha256(data).hexdigest()
 
 
+def check_review_files(
+    run_path: Path, audit: dict, repair: dict, tested_file: Path | None = None,
+) -> str:
+    """Validate a resolved review's evidence and return the original source with its line endings."""
+    if repair["status"] not in ("pending_verification", "verification_failed", "verified"):
+        raise ValueError("This review has no staged candidate.")
+    submission = json.loads((run_path / "submission.json").read_bytes())
+    rfc = RfcSection(**submission["rfc"])
+    scope = repair["scope"]
+    if not (audit.get("case_id") == repair["case_id"]
+            and scope["protocol"] == audit["protocol"] == submission["protocol"]
+            and scope["rule_id"] == audit["rule_id"] == rfc.rule_id
+            and scope["model_version"] == audit["rfc_section_sha256"] == fingerprint(rfc.text)):
+        raise ValueError("The audit and repair reports belong to different cases or RFC sections.")
+    if "finding_index" in repair:
+        position = repair["finding_index"]
+        findings = audit.get("findings", [])
+        if type(position) is not int or not 1 <= position <= len(findings):
+            raise ValueError("Invalid finding index in the repair report.")
+        finding = findings[position - 1]
+        if (finding.get("status") != "potential_deviation" or finding.get("file") != repair["file"]
+                or finding.get("problem_type") != scope["problem_type"] or not citation_matches(finding, rfc)
+                or str(finding.get("first_line")) != str(repair["line_start"])
+                or str(finding.get("last_line")) != str(repair["line_end"])):
+            raise ValueError("The staged correction does not match the selected audit finding.")
+
+    index = json.loads((run_path / "source_index.json").read_bytes())
+    name = repair["file"]
+    original = indexed_source(submission, index, name)
+    if fingerprint(original) != repair["source_sha256"]:
+        raise ValueError("The original source changed. Submit a new review.")
+
+    staged = Path(repair["candidate_path"])
+    candidate = (run_path / staged).resolve()
+    if staged != Path("candidate") / name or not candidate.is_relative_to(run_path / "candidate"):
+        raise ValueError("The staged candidate path is outside the review's candidate folder or mismatched.")
+    expected = repair["candidate_sha256"]
+    if expected == repair["source_sha256"] or hashlib.sha256(candidate.read_bytes()).hexdigest() != expected:
+        raise ValueError("The staged candidate changed or is identical to the original. Start a new review.")
+    if tested_file is not None and tested_file.resolve(strict=True) != candidate:
+        if hashlib.sha256(tested_file.read_bytes()).hexdigest() != expected:
+            raise ValueError("The tested source file does not match the staged candidate.")
+    if "patch_sha256" in repair:
+        if hashlib.sha256((run_path / "candidate.patch").read_bytes()).hexdigest() != repair["patch_sha256"]:
+            raise ValueError("The staged patch changed. Start a new review.")
+    return original
+
+
+def compare_junit(baseline_junit: Path, candidate_junit: Path, target: str | list[str]) -> dict:
+    """Compare report contents only. Source binding and archival are handled by verify_review."""
+    requested = [target] if isinstance(target, str) else target
+    if not isinstance(requested, list) or not requested or any(
+        not isinstance(name, str) or not name.strip() for name in requested
+    ):
+        raise ValueError("Provide one or more non-empty target test IDs.")
+    targets = [name.strip() for name in requested]
+    target_set = set(targets)
+    if len(targets) != len(target_set):
+        raise ValueError("Duplicate target test IDs are not allowed.")
+
+    before, baseline_hash = junit_results(baseline_junit)
+    messages = {}
+    after, candidate_hash = junit_results(candidate_junit, messages=messages)
+    baseline_errors = sorted(test_id for test_id, status in before.items() if status == "error")
+    baseline_misses = [name for name in targets if before.get(name) != "failure"]
+    candidate_misses = [name for name in targets if after.get(name) != "passed"]
+    # 修复前通过的用例用作正常对照。候选报告里缺失或跳过的对照用例也会被标记。
+    controls = sorted(test_id for test_id, status in before.items() if status == "passed")
+    regressed = [test_id for test_id in controls if after.get(test_id) != "passed"]
+    failures = sorted((test_id for test_id, status in after.items() if status in ("error", "failure")),
+                      key=lambda test_id: (test_id not in target_set, test_id))
+    newly_skipped = sorted(test_id for test_id, status in after.items()
+                           if status == "skipped" and before.get(test_id) != "skipped")
+    checks = [
+        {"check": "target_fails_on_baseline", "passed": not baseline_misses, "not_failing": baseline_misses},
+        {"check": "target_passes_on_candidate", "passed": not candidate_misses, "not_passing": candidate_misses},
+        {"check": "baseline_suite_has_no_errors", "passed": not baseline_errors, "errors": baseline_errors},
+        {"check": "baseline_controls_preserved", "passed": bool(controls) and not regressed,
+         "baseline_passing": len(controls), "regressed_or_missing": regressed},
+        {"check": "same_test_suite", "passed": before.keys() == after.keys() and not newly_skipped,
+         "missing": sorted(before.keys() - after.keys()), "added": sorted(after.keys() - before.keys()),
+         "newly_skipped": newly_skipped},
+        {"check": "candidate_suite_has_no_failures", "passed": not failures, "failures": failures},
+    ]
+    passed = all(check["passed"] for check in checks)
+    return {
+        "status": "verified" if passed else "verification_failed",
+        "target_test": targets[0],
+        "target_tests": targets,
+        "target_results": [
+            {"test_id": name, "baseline": before.get(name, "missing"), "candidate": after.get(name, "missing"),
+             "passed": before.get(name) == "failure" and after.get(name) == "passed"}
+            for name in targets
+        ],
+        "baseline_junit_sha256": baseline_hash,
+        "candidate_junit_sha256": candidate_hash,
+        "candidate_failures": [
+            {"test_id": test_id[:160], "status": after[test_id], "message": messages[test_id]}
+            for test_id in failures[:3]
+        ],
+        "checks": checks,
+    }
+
+
 def verify_review(
     workspace: Path, run_path: Path, tested_file: Path,
-    baseline_junit: Path, candidate_junit: Path, target: str,
+    baseline_junit: Path, candidate_junit: Path, target: str | list[str],
 ) -> dict:
     run_path = resolve_review(workspace, run_path)
     audit = json.loads((run_path / "audit_report.json").read_bytes())
     repair = json.loads((run_path / "repair_report.json").read_bytes())
-    if repair["status"] not in ("pending_verification", "verification_failed", "verified"):
-        raise ValueError("This review has no staged candidate.")
-
-    candidate = (run_path / repair["candidate_path"]).resolve()
-    if not candidate.is_relative_to(run_path / "candidate"):
-        raise ValueError("The staged candidate path is outside the review's candidate folder.")
-    expected_hash = repair["candidate_sha256"]
-    if hashlib.sha256(candidate.read_bytes()).hexdigest() != expected_hash:
-        raise ValueError("The staged candidate changed. Start a new review before verifying.")
-    tested_hash = hashlib.sha256(tested_file.read_bytes()).hexdigest()
-    if tested_hash != expected_hash:
-        raise ValueError("The tested source file does not match the staged candidate.")
-
-    before, baseline_hash = junit_results(baseline_junit)
-    after, candidate_hash = junit_results(candidate_junit)
-    controls = sorted(test_id for test_id, status in before.items() if status == "passed")
-    regressed = [test_id for test_id in controls if after.get(test_id) != "passed"]
-    failures = sorted(test_id for test_id, status in after.items() if status in ("error", "failure"))
-    checks = [
-        {"check": "candidate_source_matches", "passed": True},
-        {"check": "target_fails_on_baseline", "passed": before.get(target) == "failure"},
-        {"check": "target_passes_on_candidate", "passed": after.get(target) == "passed"},
-        {"check": "baseline_controls_preserved", "passed": bool(controls) and not regressed,
-         "baseline_passing": len(controls), "regressed_or_missing": regressed},
-        {"check": "candidate_suite_has_no_failures", "passed": not failures, "failures": failures},
-    ]
-    passed = all(check["passed"] for check in checks)
-    if repair["status"] == "verified" and not passed:
-        raise ValueError("This candidate already has a verified archive. Start a separate review for new evidence.")
-
+    check_review_files(run_path, audit, repair, tested_file)
+    comparison = compare_junit(baseline_junit, candidate_junit, target)
+    passed = comparison["status"] == "verified"
     verification = {
+        **comparison,
         "case_id": repair["case_id"],
-        "status": "verified" if passed else "verification_failed",
-        "candidate_sha256": tested_hash,
-        "target_test": target,
-        "baseline_junit_sha256": baseline_hash,
-        "candidate_junit_sha256": candidate_hash,
-        "checks": checks,
+        "source_sha256": repair["source_sha256"],
+        "candidate_sha256": repair["candidate_sha256"],
+        "checks": [
+            {"check": "original_source_matches", "passed": True},
+            {"check": "candidate_source_matches", "passed": True},
+            *comparison["checks"],
+        ],
     }
+    # 已通过的证据只读复核，避免运行目录与 SQLite 中的初次归档不一致。
+    if repair["status"] == "verified":
+        prior = json.loads((run_path / "verification_report.json").read_bytes())
+        # 单目标历史报告没有逐项结果。仅在目标与两份报告指纹完全一致时兼容旧格式。
+        if "target_tests" not in prior and len(comparison["target_tests"]) == 1:
+            legacy = {k: v for k, v in verification.items() if k not in ("target_tests", "target_results")}
+            legacy["checks"] = [
+                {k: v for k, v in row.items() if k not in ("not_failing", "not_passing")}
+                for row in verification["checks"] if row["check"] != "baseline_suite_has_no_errors"
+            ]
+            same_evidence = prior == legacy
+        else:
+            same_evidence = prior == verification
+        if not passed or not same_evidence:
+            raise ValueError("This candidate already has a verified archive. Start a separate review for new evidence.")
+        return {**prior, "archived": False, "path": str(run_path)}
+
     repair["status"] = verification["status"]
-    library = make_experience_agent(workspace)
-    archived = library.archive_project(ExperienceScope(**repair["scope"]), audit, repair, verification)
+    # 验证通过的案例才能归档。使用过历史经验时，也会写入本次复用的反馈。
+    archived = False
+    if passed or repair.get("experience_id"):
+        scope = ExperienceScope(**repair["scope"])
+        archived = make_experience_agent(workspace).archive_project(scope, audit, repair, verification)
     write_report(run_path / "verification_report.json", verification)
     write_report(run_path / "repair_report.json", repair)
     return {**verification, "archived": archived, "path": str(run_path)}

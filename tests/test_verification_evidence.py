@@ -1,0 +1,147 @@
+"""Check that only comparable, reproducible regression evidence enters the library."""
+
+import json
+import tempfile
+import unittest
+from dataclasses import asdict
+from pathlib import Path
+
+from protocol_audit.experience_agent import ExperienceScope
+from protocol_audit.pipeline import write_report
+from protocol_audit.project_verification import check_review_files, junit_results, verify_review
+from protocol_audit.review import prepare_submission
+from protocol_audit.submission import fingerprint
+
+TARGET = '<testcase name="target"/>'
+FAIL = '<testcase name="target"><failure/></testcase>'
+CONTROL = '<testcase name="control"/>'
+
+
+class VerificationEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.workspace = root / "results"
+        source_dir = root / "source"
+        name = "lib/limits.c"
+        self.source = source_dir / name
+        self.source.parent.mkdir(parents=True)
+        self.source.write_bytes(b"int limit = 0;\r\n")
+        spec = root / "rfc99999.txt"
+        spec.write_text("1.2 Limits\nThe limit must be positive.", encoding="utf-8")
+        self.run_path, rfc, sources, windows = prepare_submission(source_dir, spec, "1.2", "Test", self.workspace)
+        scope = ExperienceScope("Test", rfc.rule_id, "other", fingerprint(rfc.text))
+        self.candidate = self.run_path / "candidate" / name
+        self.candidate.parent.mkdir(parents=True)
+        self.candidate.write_bytes(b"int limit = 1;\r\n")
+        self.patch = self.run_path / "candidate.patch"
+        self.patch.write_bytes(b"-int limit = 0;\r\n+int limit = 1;\r\n")
+        write_report(self.run_path / "audit_report.json", {
+            "case_id": "example", "rule_id": rfc.rule_id, "protocol": "Test",
+            "rfc_section_sha256": scope.model_version,
+            "findings": [{"status": "potential_deviation", "file": name, "problem_type": "other",
+                          "first_line": "1", "last_line": "1", "window": windows[0].summary(),
+                          "rfc_quote": "The limit must be positive."}],
+        })
+        write_report(self.run_path / "repair_report.json", {
+            "case_id": "example", "scope": asdict(scope), "file": name, "status": "pending_verification",
+            "finding_index": 1, "line_start": 1, "line_end": 1,
+            "candidate_path": "candidate/" + name, "source_sha256": fingerprint(sources[name]),
+            "candidate_sha256": fingerprint(self.candidate.read_bytes().decode()),
+            "patch_sha256": fingerprint(self.patch.read_bytes().decode()),
+        })
+        self.before = root / "before.xml"
+        self.after = root / "after.xml"
+
+    def verify(self, before=FAIL + CONTROL, after=TARGET + CONTROL):
+        for path, cases in ((self.before, before), (self.after, after)):
+            path.write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+        return verify_review(self.workspace, self.run_path, self.candidate, self.before, self.after, "target")
+
+    def test_rejects_original_candidate_or_patch_drift_before_archiving(self):
+        for path in (self.source, self.candidate, self.patch):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    self.verify()
+                path.write_bytes(original)
+        self.assertFalse((self.run_path / "verification_report.json").exists())
+        self.assertFalse((self.workspace / "experience.sqlite3").exists())
+
+    def test_checks_selected_finding_and_preserves_original_line_endings(self):
+        audit = json.loads((self.run_path / "audit_report.json").read_bytes())
+        repair = json.loads((self.run_path / "repair_report.json").read_bytes())
+        self.assertEqual(check_review_files(self.run_path, audit, repair), "int limit = 0;\r\n")
+        for change in ({"case_id": "different"}, {"finding_index": 0}, {"line_start": 2},
+                       {"line_end": 2}, {"file": "other.c"}, {"scope": {**repair["scope"], "problem_type": "timers"}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_review_files(self.run_path, audit, {**repair, **change})
+
+    def test_refuses_changed_rfc_quote_or_source_window(self):
+        path = self.run_path / "audit_report.json"
+        audit = json.loads(path.read_bytes())
+        finding = audit["findings"][0]
+        for change in ({"rfc_quote": "Unrelated text."}, {"window": {**finding["window"], "start": 2}}):
+            with self.subTest(change=change):
+                write_report(path, {**audit, "findings": [{**finding, **change}]})
+                with self.assertRaisesRegex(ValueError, "finding"):
+                    self.verify()
+        self.assertFalse((self.workspace / "experience.sqlite3").exists())
+
+    def test_requires_failing_target_normal_control_and_matching_suite(self):
+        other = '<testcase name="other"><failure/></testcase>'
+        for before, after, failed_check in (
+            (FAIL, TARGET, "baseline_controls_preserved"),
+            (FAIL.replace("failure", "error") + CONTROL, TARGET + CONTROL, "target_fails_on_baseline"),
+            (FAIL + CONTROL, TARGET + CONTROL.replace("/>", ' status="notrun"/>'), "baseline_controls_preserved"),
+            (FAIL + CONTROL, TARGET.replace("/>", ' disabled="true"/>') + CONTROL, "target_passes_on_candidate"),
+            (FAIL + CONTROL + other, TARGET + CONTROL, "same_test_suite"),
+            (FAIL + CONTROL + other, TARGET + CONTROL + other.replace("failure", "skipped"), "same_test_suite"),
+            (FAIL + CONTROL, TARGET + CONTROL + '<testcase name="extra"/>', "same_test_suite"),
+        ):
+            with self.subTest(before=before, after=after):
+                result = self.verify(before, after)
+                self.assertEqual(result["status"], "verification_failed")
+                self.assertFalse(result["archived"])
+                self.assertIn(failed_check, [row["check"] for row in result["checks"] if not row["passed"]])
+        self.assertFalse((self.workspace / "experience.sqlite3").exists())
+
+    def test_failure_feedback_is_bounded_and_prioritizes_the_target(self):
+        failures = "".join(f'<testcase name="{i}"><error>test {i} failed</error></testcase>' for i in range(4))
+        target = FAIL.replace("<failure/>", '<failure message="' + "x" * 500 + '"/>')
+        result = self.verify(FAIL + CONTROL + failures, target + CONTROL + failures)
+        self.assertEqual(result["status"], "verification_failed")
+        details = result["candidate_failures"]
+        self.assertEqual(len(details), 3)
+        self.assertEqual(details[0], {"test_id": "target", "status": "failure", "message": "x" * 240})
+        self.assertEqual(details[1]["message"], "test 0 failed")
+
+    def test_verified_evidence_cannot_be_replaced_even_by_another_pass(self):
+        skipped = '<testcase name="optional"><skipped/></testcase>'
+        reports = (FAIL + CONTROL + skipped, TARGET + CONTROL + skipped)
+        self.assertTrue(self.verify(*reports)["archived"])
+        saved = self.run_path / "verification_report.json"
+        evidence = json.loads(saved.read_bytes())
+        self.assertFalse(self.verify(*reports)["archived"])
+        for changed in (TARGET + CONTROL, FAIL + CONTROL):
+            with self.assertRaisesRegex(ValueError, "already has a verified archive"):
+                self.verify(after=changed)
+        self.assertEqual(json.loads(saved.read_bytes()), evidence)
+
+    def test_namespaces_nested_suites_and_inconsistent_counts(self):
+        suite = ('<testsuites xmlns="urn:tests" tests="2"><testsuite failures="1">'
+                 + FAIL + CONTROL + "</testsuite></testsuites>")
+        self.before.write_text(suite, encoding="utf-8")
+        self.assertEqual(junit_results(self.before)[0], {"target": "failure", "control": "passed"})
+        for invalid in (
+            suite.replace('tests="2"', 'tests="3"'), suite.replace('failures="1"', 'failures="0"'),
+            suite.replace('tests="2"', 'tests="2" skipped="1"'),
+            suite.replace(CONTROL, TARGET), suite.replace(CONTROL, "<error/>"),
+            suite.replace(CONTROL, '<testcase name="control" status="pending"/>'),
+        ):
+            with self.subTest(invalid=invalid):
+                self.before.write_text(invalid, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    junit_results(self.before)

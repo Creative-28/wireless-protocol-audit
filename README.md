@@ -2,19 +2,95 @@
 
 输入自己的 Python 或 C/C++ 源码、RFC 纯文本文件、协议名称和要核查的章节。索引 Agent 筛选相关源码片段，检测 Agent 给出条款与行号证据，修复 Agent 生成候选补丁，经验库管理模块在回归验证通过后配对归档。
 
-## 1. 检查输入
+项目使用 Python 3.10 及以上版本。下列命令在仓库根目录执行。使用 `--output <工作区>` 时请放在子命令之前，后续命令使用同一工作区。默认输出到 `results/project`。
 
-需要 Python 3.10 或更新版本。在项目目录执行。下面以工作区中的 lwIP DHCPv4 客户端源码为输入。也可以把源码路径换成自己的文件或需要检查的子目录：
+## 克隆后使用
+
+仓库包含源码、测试、lwIP 的 `dhcp.c` 和 RFC 2131。可先运行 `python -m unittest discover -s tests -v`，再使用下文的 `index` 命令。未准备外部材料时，依赖样本的测试会跳过。
+
+六协议检查和 C 编译使用独立的样本目录。请在仓库的同级目录准备以下文件，或使用 `check --samples`、`lwip-test --archive` 指定对应位置。规则表记录了各文件的 SHA-256，源码归档须与所列版本及指纹一致。
+
+```text
+RFCAudit 论文样本/
+  02-RFC规范/
+    rfc2080.txt  rfc2131.txt  rfc2236.txt  rfc2332.txt  rfc5880.txt  rfc8966.txt
+  03-开源实现参考/
+    FRRouting-frr-10.7.1.zip
+    lwIP-master.zip
+```
+
+材料来源包括 [RFC Editor](https://www.rfc-editor.org/)、[FRRouting 10.7.1](https://github.com/FRRouting/frr/releases/tag/frr-10.7.1)、[lwIP 对应提交](https://github.com/lwip-tcpip/lwip/tree/777e6d40d510a3de4357a268532f6b5bcc039037) 和 [公开案例清单](https://github.com/zmw12306/RFCAudit/blob/main/BugList.pdf)。模型配置、编译器、运行结果和 SQLite 经验库均由本地环境提供。
+
+## 六种协议的批量检查
+
+在项目目录执行下列命令。第一条只读取本地材料，第二条还会编译并执行两套 lwIP 离线测试，第三条只处理指定协议。
+
+```powershell
+python -m protocol_audit check
+python -m protocol_audit check --runtime
+python -m protocol_audit check --protocol BFD
+```
+
+程序从 [规则与案例编号表](protocol_audit/protocols.json) 读取规则，核对六份 RFC、两个固定版本的源码归档及其指纹。材料默认位于上一级的 `RFCAudit 论文样本`，可用 `--samples` 另行指定。每次运行保存在 `results/project/benchmarks/run-*/`。运行后查看输出目录中的 `report.md`。
+
+| 协议 | RFC | 公开编号 | 本地检查 |
+| --- | --- | --- | --- |
+| Babel | 8966 | 1–10 | 端口、Hello 和 Update 类型 |
+| BFD | 5880 | 11–24 | 版本与 Init、Up 状态编码 |
+| RIPng | 2080 | 25–26 | 端口、请求和响应类型 |
+| NHRP | 2332 | 27–36 | 版本、解析请求和响应类型 |
+| DHCPv4 | 2131 | 37–40 | 操作码、端口，另有 15 项 ACK 计时检查 |
+| IGMP | 2236 | 41–47 | 消息类型，另有两个接口的初始成员状态检查与 6 项运行对照 |
+
+**检查范围**。19 项常量检查只识别头文件中唯一的整数字面量声明，不展开宏表达式或推断条件编译结果。引文、声明行号、预期值、实测值及指纹保存在 `report.json`。要核对本地源码树，在单个协议后加 `--checkout '<实现仓库根目录>'`，此模式不会执行源码。FRRouting 四个协议目前未接入本机拓扑测试。
+
+**导入外部测试**。各项目可把已有测试结果导出为 JUnit XML。使用 `--suite` 统计各协议的通过、跳过和失败数。可以在同一命令中重复该参数。
+
+```powershell
+python -m protocol_audit check --suite 'BFD=./bfd.xml' --suite 'Babel=./babel.xml'
+```
+
+### 按公开案例比较两版报告
+
+每个输出目录都有一份 `case_map.json`，已填写公开编号与协议。可取其中部分记录或使用整份文件。测试方确认某项测试与指定案例的对应关系后，在映射中填写以下信息。
+
+| 字段 | 取值 |
+| --- | --- |
+| `id`、`protocol` | 固定的公开编号和所属协议，不能跨协议重复计数 |
+| `baseline_junit` | 原版报告路径，按映射文件所在目录解析相对路径 |
+| `candidate_junit` | 候选版报告路径。只有原版证据时保留 `null` |
+| `targets` | 该案例对应的测试 ID 字符串数组，ID 格式为 `classname::name`，无类名时使用 `name` |
+
+```powershell
+python -m protocol_audit check --evidence '.\case_map.json'
+python -m protocol_audit check --protocol IGMP --evidence '.\case_map.json' --require-coverage
+```
+
+未关联用例时保留两个 `null` 和空数组。相同原版报告中的一个目标不能重复记到多个案例。每个目标均须从原版失败变成候选通过，且整套报告必须满足下文的对照标准。常量一致、普通测试通过、只有原版结果、缺失或跳过均不计入双报告通过数。
+
+`check` 只统计证据。外部 JUnit 不能独立证明源码版本、测试执行过程或案例归属，只有 `verify` 另行核对修改前后文件和审计证据后才会写入经验库。默认允许证据尚未齐全，返回 `coverage_incomplete`。开启 `--require-coverage` 后，选定范围内任一案例未通过报告比对，进程就会非零退出。
+
+## 1. 检查输入与运行基线
 
 ```powershell
 python -m protocol_audit index --source '.\inputs\lwip\dhcp.c' --rfc '.\inputs\rfc\rfc2131.txt' --section 4.4.5 --protocol DHCPv4
+python -m protocol_audit lwip-test
+python -m protocol_audit lwip-test --protocol IGMP
 ```
 
-`index` 在本地生成 `source_index.json` 和 `submission.json`，并打印输出目录和读取的源码数量。源码和 RFC 文件使用 UTF-8。C/C++ 通过文件与行号分段，Python 同时索引可解析的函数。一次提交应聚焦一个协议实现子目录与一个 RFC 小节。
+`index` 读取 UTF-8 源码与 RFC，生成 `source_index.json` 和 `submission.json`。`lwip-test` 直接编译原版 C 代码，两个命令均不调用模型。每次基线写入独立的 `lwip-tests/ack-*/` 或 `lwip-tests/membership-*/`，包含 `build_report.json`、`compiler.log`、`baseline.log` 和 `baseline.xml`。
+
+- 默认从 本地 `lwIP-master.zip` 读取头文件和 10 个配套 C 文件，锁定提交 `777e6d40d510a3de4357a268532f6b5bcc039037`。可以用 `--archive` 指定同一 ZIP 的其他位置。程序检查 ZIP 的 SHA-256，并将项目内 `dhcp.c` 与归档原文逐字节比较。测试其他受信任的本地版本时，用 `--source <dhcp.c 路径>` 明确选择。
+- 测试调用真实 `dhcp_handle_ack`，从已解码选项检查 1、8、24 小时租期的默认和显式 T1、T2，以及租期本身。共 15 项，未接入网络。每个测试 ID 为 `DhcpAck.<租期>::<字段>`。默认值依据 [RFC 2131 第 4.4.5 节](https://www.rfc-editor.org/rfc/rfc2131.html#section-4.4.5)。
+- 编译时可用系统 `cc`、Clang、GCC 或 Zig，也可用下面的命令安装项目本地编译器。首次编译需要生成运行库缓存。
+
+```powershell
+python -m pip install --no-deps --target .\results\toolchain ziglang==0.13.0
+```
 
 ## 2. 模型审计和候选修复
 
-模型服务需支持 [Chat Completions 的函数工具调用](https://developers.openai.com/api/docs/guides/function-calling)。通过环境变量配置服务及凭证：
+模型服务需支持 [Chat Completions 的函数工具调用](https://developers.openai.com/api/docs/guides/function-calling)。本机回环服务允许 HTTP 和空密钥，远程服务需 HTTPS 及密钥。地址可用 API 根地址或完整的 `/chat/completions` 端点。通过环境变量配置服务及凭证。
 
 ```powershell
 $env:OPENAI_BASE_URL = 'https://api.openai.com/v1'
@@ -22,7 +98,7 @@ $env:OPENAI_MODEL = '填写服务商提供的模型ID'
 $env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'API Key' -AsSecureString)).Password
 ```
 
-运行审计。程序会将指定的 RFC 小节和选中的源码片段发送给配置的模型服务：
+运行审计。程序会将指定的小节和选中的源码片段发给配置的模型服务。修复请求还可能附带经验摘要、上次补丁与失败断言。
 
 ```powershell
 python -m protocol_audit review --source '.\inputs\lwip\dhcp.c' --rfc '.\inputs\rfc\rfc2131.txt' --section 4.4.5 --protocol DHCPv4
@@ -34,36 +110,54 @@ python -m protocol_audit review --source '.\inputs\lwip\dhcp.c' --rfc '.\inputs\
 - `repair_report.json` 记录候选方案和采用的经验。有可局部修改的发现时，输出 `candidate.patch` 和 `candidate/` 下的候选文件，状态为 `pending_verification`。可以在源码副本里审阅这个补丁。
 - `agent_trace.json` 记录本次模型调用及结构化结果。
 
-检索默认最多取 3 条经验。先按协议、章节、缺陷类型和 RFC 节正文指纹筛选，再结合历史回归反馈排序。只取摘要用于本次修复。可用 `--top-k` 调整数量。
+检索默认最多取 3 条经验。先按协议、章节、缺陷类型和 RFC 节正文指纹筛选，再结合历史回归反馈排序。只取摘要用于本次修复。用 `--top-k 0` 关闭检索，或用 `--top-k 1` 至 `--top-k 10` 指定上限。
+
+### 从已完成的审计继续修复
+
+`review --audit-only` 只生成审计证据。若修复调用中断，已有 `audit_report.json` 的目录也能继续使用。终端输出 `finding_indices`，对应审计报告中从 1 开始的序号。省略 `--finding` 时优先选取不超过 12 行的可修复发现。
+
+```powershell
+python -m protocol_audit repair --run '<审计目录>' --finding '<发现编号>'
+```
+
+修复 Agent 只替换引用范围，保留原始文件和已有报告。替换代码上限为 24 行、4,096 个字符。候选文件未经行为验证时保持 `pending_verification`。证据不足、改动过大、语法检查失败或重复提交已失败的候选时，查看 `repair_report.json` 的 `reason`。只有 Python 候选在暂存前进行语法检查，C/C++ 需要编译验证。
 
 ## 3. 回归验证与入库
 
-在原版本和应用候选补丁的源码副本上运行同一套现有项目测试，分别导出 JUnit XML。给出真正参与测试的候选源文件和要验证的测试 ID（JUnit 中的 `classname::name`）：
+### lwIP 计时和成员状态测试
+
+默认运行 DHCPv4 租约测试。IGMP 使用 `--protocol IGMP`，对应 RFC 2236 第 6 节与 `igmp.c`。两套测试均不收发网络报文。
+
+先确认基线报告中有失败的目标用例。检查 `candidate.patch` 和候选源码后，在可信或隔离的构建环境中执行以下命令。该命令会编译并运行本地 C 代码，临时构建目录不提供进程隔离。
 
 ```powershell
-python -m protocol_audit verify --run '<review打印的输出目录>' --tested-file '<测试时实际使用的候选源文件>' --baseline-junit '.\baseline.xml' --candidate-junit '.\candidate.xml' --target-test 'LeaseTests::timers_are_ordered'
+python -m protocol_audit lwip-test --run '<候选所在的运行目录>' --target-test '<基线失败用例 ID>'
 ```
 
-程序核对候选文件指纹、目标用例从失败变为通过，以及原本通过的用例仍通过。结果写入 `verification_report.json`。通过后，审计报告、修复报告与验收证据配对归档到 SQLite。该入口验证提交的测试证据，项目自己的测试环境负责执行测试。
+命令核对原始版本、补丁和候选后重跑基线。若目标未在原版失败，停止验证，不执行候选或写入经验。若目标失败，再用相同编译参数和测试编译候选，记录两份 JUnit、构建日志和指纹，自动执行验收。输出保存在该运行目录的 `lwip-tests/` 下。
 
-验证失败时，可把失败报告交回修复 Agent。新候选会写入独立目录，继续按同一组测试验证。
+### 其他项目测试
+
+由受信任的项目测试工具在原版与候选版上分别运行同一套用例，输出两份 JUnit XML。选取原版确实失败的 `classname::name`。外部报告的来源和执行环境由测试方负责。
 
 ```powershell
-python -m protocol_audit revise --run '<验证失败的审计输出目录>'
+python -m protocol_audit verify --run '<候选所在的运行目录>' --tested-file '<参测候选文件>' --baseline-junit '.\baseline.xml' --candidate-junit '.\candidate.xml' --target-test '<基线失败用例 ID>'
 ```
 
+两版的用例 ID 集合须一致，不能新增跳过。`verify` 和 `lwip-test` 可重复使用 `--target-test` 指定多个目标。所有目标都必须从 `failure` 变为通过，原版无执行错误且至少有一个通过的正常对照，全部正常对照继续通过，候选无失败或错误。结果写入 `verification_report.json`。通过后保存到 SQLite，已归档的证据不能被另一份报告覆盖。
+
+### 失败重试与查询
+
+`revise` 读取匹配的失败报告、补丁和最多 3 条候选失败摘要，再生成独立候选。新一轮沿用同一组测试。构建环境失败或报告损坏时，先解决构建或报告问题。
+
 ```powershell
+python -m protocol_audit revise --run '<验证失败的运行目录>'
 python -m protocol_audit library --count
 python -m protocol_audit library
-```
-
-可用 `--output <工作区>` 在子命令前指定报告和经验库位置。每次审计单独保存报告，同一工作区的审计和验证共用经验库。
-
-开发回归测试：
-
-```powershell
 python -m unittest discover -s tests -v
 ```
+
+命令退出码 0 表示命令完成，修复进度以 `repair_status` 为准。退出码 1 表示基线有失败或验证未通过，2 表示输入、构建、模型或存储出错。
 
 ## 输入材料来源
 
